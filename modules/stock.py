@@ -60,7 +60,7 @@ def index():
         query += " AND r.receipt_date <= %s"
         params.append(to_date)
 
-    query += " ORDER BY r.receipt_date DESC"
+    query += " ORDER BY r.receipt_date DESC, r.id DESC LIMIT 200"
 
     c.execute(query, tuple(params))
     receipts = fetchall(c)
@@ -425,7 +425,7 @@ def download():
         query += " AND r.receipt_date <= %s"
         params.append(to_date)
 
-    query += " ORDER BY r.receipt_date DESC"
+    query += " ORDER BY r.receipt_date DESC, r.id DESC LIMIT 200"
 
     c.execute(query, tuple(params))
     rows = fetchall(c)

@@ -1,6 +1,8 @@
+import os
+import threading
 import psycopg2
 import psycopg2.extras
-import os
+from psycopg2 import pool as pg_pool
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -12,6 +14,56 @@ DB_CONFIG = {
     'user':     os.environ.get('PG_USER'),
     'password': os.environ.get('PG_PASSWORD'),
 }
+
+_pool_lock = threading.Lock()
+_connection_pool = None
+
+
+def _get_pool():
+    global _connection_pool
+    if _connection_pool is None:
+        with _pool_lock:
+            if _connection_pool is None:
+                _connection_pool = pg_pool.ThreadedConnectionPool(
+                    minconn=2,
+                    maxconn=20,
+                    **DB_CONFIG,
+                )
+    return _connection_pool
+
+
+class _PooledConnection:
+    """Thin wrapper around a psycopg2 connection that returns it to the pool on close()."""
+
+    def __init__(self, pool_obj, conn):
+        object.__setattr__(self, '_pool', pool_obj)
+        object.__setattr__(self, '_conn', conn)
+        object.__setattr__(self, '_closed', False)
+
+    def close(self):
+        if object.__getattribute__(self, '_closed'):
+            return
+        object.__setattr__(self, '_closed', True)
+        conn = object.__getattribute__(self, '_conn')
+        pool_obj = object.__getattribute__(self, '_pool')
+        try:
+            if not conn.closed:
+                conn.rollback()
+        except Exception:
+            pass
+        pool_obj.putconn(conn, close=bool(conn.closed))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, '_conn'), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, '_conn'), name, value)
 
 
 def get_database_url():
@@ -26,9 +78,13 @@ def get_database_url():
 
 
 def get_db():
-    conn = psycopg2.connect(**DB_CONFIG)
+    pool_obj = _get_pool()
+    conn = pool_obj.getconn()
+    if conn.closed:
+        pool_obj.putconn(conn, close=True)
+        conn = pool_obj.getconn()
     conn.autocommit = False
-    return conn
+    return _PooledConnection(pool_obj, conn)
 
 
 def fetchall(cursor):

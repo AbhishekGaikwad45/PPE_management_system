@@ -19,6 +19,12 @@ from flask import Blueprint, render_template, render_template_string, request, r
 from database.db import get_db, fetchall, fetchone
 from functools import wraps
 from modules.logs import log_action
+import threading
+import time
+
+_PERM_CACHE_TTL = 60
+_perm_cache = {}
+_perm_cache_lock = threading.Lock()
 
 users_admin_bp = Blueprint('users_admin', __name__, url_prefix='/admin/users')
 
@@ -165,6 +171,14 @@ def has_permission(action, module=None, department=None):
     dept = department if department is not None else session.get('department')
     dept_str = dept if dept else ''
 
+    cache_key = (role, action, module, dept_str)
+    now_mono = time.monotonic()
+    with _perm_cache_lock:
+        cached = _perm_cache.get(cache_key)
+        if cached and (now_mono - cached[0]) < _PERM_CACHE_TTL:
+            return cached[1]
+
+    result = None
     if module:
         conn = get_db()
         c = conn.cursor()
@@ -190,17 +204,21 @@ def has_permission(action, module=None, department=None):
                 'can_delete': 'can_delete',
             }
             col = col_map.get(action, action)
-            return bool(row.get(col, False))
+            result = bool(row.get(col, False))
 
-    if action in ('view', 'can_view'):
-        return True
+    if result is None:
+        if action in ('view', 'can_view'):
+            result = True
+        elif dept:
+            perms = get_department_role_permissions(dept)
+            result = bool(perms.get(role, {}).get(action))
+        else:
+            perms = get_role_permissions()
+            result = bool(perms.get(role, {}).get(action))
 
-    if dept:
-        perms = get_department_role_permissions(dept)
-        return bool(perms.get(role, {}).get(action))
-
-    perms = get_role_permissions()
-    return bool(perms.get(role, {}).get(action))
+    with _perm_cache_lock:
+        _perm_cache[cache_key] = (now_mono, result)
+    return result
 
 
 def login_required(f):
@@ -534,6 +552,14 @@ def has_permission(action, module=None, department=None):
     dept = department if department is not None else session.get('department')
     dept_str = dept if dept else ''
 
+    cache_key = (role, action, module, dept_str)
+    now_mono = time.monotonic()
+    with _perm_cache_lock:
+        cached = _perm_cache.get(cache_key)
+        if cached and (now_mono - cached[0]) < _PERM_CACHE_TTL:
+            return cached[1]
+
+    result = None
     if module:
         conn = get_db()
         c = conn.cursor()
@@ -559,17 +585,21 @@ def has_permission(action, module=None, department=None):
                 'can_delete': 'can_delete',
             }
             col = col_map.get(action, action)
-            return bool(row.get(col, False))
+            result = bool(row.get(col, False))
 
-    if action in ('view', 'can_view'):
-        return True
+    if result is None:
+        if action in ('view', 'can_view'):
+            result = True
+        elif dept:
+            perms = get_department_role_permissions(dept)
+            result = bool(perms.get(role, {}).get(action))
+        else:
+            perms = get_role_permissions()
+            result = bool(perms.get(role, {}).get(action))
 
-    if dept:
-        perms = get_department_role_permissions(dept)
-        return bool(perms.get(role, {}).get(action))
-
-    perms = get_role_permissions()
-    return bool(perms.get(role, {}).get(action))
+    with _perm_cache_lock:
+        _perm_cache[cache_key] = (now_mono, result)
+    return result
 
 
 def login_required(f):

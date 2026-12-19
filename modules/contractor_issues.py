@@ -182,7 +182,7 @@ def index():
         query += " AND cir.issue_date >= %s"; params.append(from_date)
     if to_date:
         query += " AND cir.issue_date <= %s"; params.append(to_date)
-    query += " ORDER BY cir.issue_date DESC"
+    query += " ORDER BY cir.issue_date DESC, cir.id DESC LIMIT 200"
 
     c.execute(query, tuple(params))
     issues = fetchall(c)
@@ -408,7 +408,7 @@ def download():
     if to_date:
         query += " AND cir.issue_date <= %s"
         params.append(to_date)
-    query += " ORDER BY cir.issue_date DESC"
+    query += " ORDER BY cir.issue_date DESC, cir.id DESC LIMIT 200"
 
     c.execute(query, tuple(params))
     rows = fetchall(c)

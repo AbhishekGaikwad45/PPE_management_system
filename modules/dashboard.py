@@ -1,20 +1,28 @@
 from flask import Blueprint, render_template, session, redirect, url_for
 from database.db import get_db, fetchall
-from datetime import date
+from datetime import date, timedelta
+import threading
+import time
 
 
 dashboard_bp = Blueprint('dashboard', __name__)
+
+_CACHE_TTL_SECONDS = 60
+_dashboard_cache = {}
+_dashboard_cache_lock = threading.Lock()
+
 
 @dashboard_bp.route('/dashboard')
 def index():
     if 'user' not in session:
         return redirect(url_for('auth.login'))
 
-    conn = get_db()
-    c = conn.cursor()
-
-    today = date.today().strftime('%Y-%m-%d')
-    month = date.today().strftime('%Y-%m')
+    today_dt = date.today()
+    today = today_dt.strftime('%Y-%m-%d')
+    month = today_dt.strftime('%Y-%m')
+    month_start = f"{month}-01"
+    month_end = f"{month}-31"
+    twelve_months_ago = (today_dt - timedelta(days=365)).strftime('%Y-%m-01')
 
     role = session.get("role")
     dept = session.get("department")
@@ -31,6 +39,16 @@ def index():
                 dept_variants.append(d.lower())
     else:
         dept_variants = []
+
+    cache_key = (is_admin, tuple(sorted(dept_variants)), today)
+    now_mono = time.monotonic()
+    with _dashboard_cache_lock:
+        cached = _dashboard_cache.get(cache_key)
+        if cached and (now_mono - cached[0]) < _CACHE_TTL_SECONDS:
+            return render_template("dashboard.html", **cached[1])
+
+    conn = get_db()
+    c = conn.cursor()
 
     # ==========================
     # Employees
@@ -111,17 +129,17 @@ def index():
     # ==========================
     if is_admin:
         c.execute(
-            "SELECT COALESCE(SUM(qty),0) FROM issue_register WHERE issue_date LIKE %s",
-            (month + '%',)
+            "SELECT COALESCE(SUM(qty),0) FROM issue_register WHERE issue_date >= %s AND issue_date <= %s",
+            (month_start, month_end)
         )
     else:
         c.execute("""
             SELECT COALESCE(SUM(ir.qty),0)
             FROM issue_register ir
             JOIN employees e ON ir.employee_id=e.id
-            WHERE ir.issue_date LIKE %s
+            WHERE ir.issue_date >= %s AND ir.issue_date <= %s
             AND LOWER(e.department) = ANY(%s)
-        """, (month + '%', dept_variants))
+        """, (month_start, month_end, dept_variants))
 
     issued_month = c.fetchone()[0]
 
@@ -133,10 +151,10 @@ def index():
             SELECT e.department, COALESCE(SUM(ir.qty),0) AS total
             FROM issue_register ir
             JOIN employees e ON ir.employee_id=e.id
-            WHERE ir.issue_date LIKE %s
+            WHERE ir.issue_date >= %s AND ir.issue_date <= %s
             AND e.department IS NOT NULL AND TRIM(e.department) <> ''
             GROUP BY e.department
-        """, (month + '%',))
+        """, (month_start, month_end))
         _raw = fetchall(c)
         _m = {}
         for row in _raw:
@@ -154,20 +172,14 @@ def index():
     # ==========================
     if is_admin:
         c.execute("""
-            SELECT i.item_name,
-                   i.stock,
-                   i.min_stock,
-                   COALESCE(
-                       string_agg(DISTINCT e.department, ', ') FILTER (WHERE e.department IS NOT NULL),
-                       'N/A'
-                   ) AS departments
-            FROM items i
-            LEFT JOIN issue_register ir ON ir.item_id = i.id
-            LEFT JOIN employees e ON ir.employee_id = e.id
-            WHERE i.stock <= i.min_stock
-            AND i.min_stock > 0
-            GROUP BY i.item_name, i.stock, i.min_stock
-            ORDER BY i.stock ASC
+            SELECT item_name,
+                   stock,
+                   min_stock,
+                   'All' AS departments
+            FROM items
+            WHERE stock <= min_stock
+            AND min_stock > 0
+            ORDER BY stock ASC
         """)
     else:
         c.execute("""
@@ -254,50 +266,22 @@ def index():
     # Employees by Department (admin hover tooltip on "Employees" KPI)
     # ==========================
     if is_admin:
-        # Fetch every active employee department (same approach as employees.py)
         c.execute("""
-            SELECT department
+            SELECT TRIM(department) AS department, COUNT(*) AS total
             FROM employees
             WHERE status='Active'
             AND department IS NOT NULL
             AND TRIM(department) <> ''
-        """)
-
-        raw_rows = fetchall(c)
-
-        dept_counts = {}
-
-        for row in raw_rows:
-            raw = row["department"]
-            raw_clean = raw.strip() if raw else ""
-
-            if not raw_clean:
-                continue
-
-            # Hide Shipping & Logistics completely
-            if raw_clean.strip().lower() in (
-                "shipping & logistics",
-                "shipping and logistics",
-                "shipping",
-                "logistics"
-            ):
-                continue
-
-            # SAME LOGIC USED IN employees.py
-            display = raw_clean
-
-            dept_counts[display] = dept_counts.get(display, 0) + 1
-
-        emp_by_dept = [
-            {
-                "department": department,
-                "total": total
-            }
-            for department, total in sorted(
-                dept_counts.items(),
-                key=lambda x: (-x[1], x[0])
+            AND LOWER(TRIM(department)) NOT IN (
+                'shipping & logistics',
+                'shipping and logistics',
+                'shipping',
+                'logistics'
             )
-        ]
+            GROUP BY TRIM(department)
+            ORDER BY total DESC, department ASC
+        """)
+        emp_by_dept = fetchall(c)
 
     else:
         emp_by_dept = []
@@ -504,24 +488,26 @@ def index():
     # ==========================
     if is_admin:
         c.execute("""
-            SELECT TO_CHAR(TO_DATE(issue_date,'YYYY-MM-DD'),'YYYY-MM') AS month,
+            SELECT SUBSTRING(issue_date, 1, 7) AS month,
                    SUM(qty) AS total
             FROM issue_register
+            WHERE issue_date >= %s
             GROUP BY month
             ORDER BY month DESC
             LIMIT 12
-        """)
+        """, (twelve_months_ago,))
     else:
         c.execute("""
-            SELECT TO_CHAR(TO_DATE(ir.issue_date,'YYYY-MM-DD'),'YYYY-MM') AS month,
+            SELECT SUBSTRING(ir.issue_date, 1, 7) AS month,
                    SUM(ir.qty) AS total
             FROM issue_register ir
             JOIN employees e ON ir.employee_id=e.id
-            WHERE LOWER(e.department) = ANY(%s)
+            WHERE ir.issue_date >= %s
+            AND LOWER(e.department) = ANY(%s)
             GROUP BY month
             ORDER BY month DESC
             LIMIT 12
-        """, (dept_variants,))
+        """, (twelve_months_ago, dept_variants))
 
     monthly_trend = fetchall(c)
 
@@ -599,8 +585,7 @@ def index():
 
     conn.close()
 
-    return render_template(
-        "dashboard.html",
+    ctx = dict(
         is_admin=is_admin,
         today=today,
         total_employees=total_employees,
@@ -620,5 +605,9 @@ def index():
         monthly_trend=monthly_trend,
         overdue_returns=overdue_returns,
         expiry_alerts=expiry_alerts,
-        calibration_alerts=calibration_alerts
+        calibration_alerts=calibration_alerts,
     )
+    with _dashboard_cache_lock:
+        _dashboard_cache[cache_key] = (time.monotonic(), ctx)
+
+    return render_template("dashboard.html", **ctx)

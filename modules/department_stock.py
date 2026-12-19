@@ -44,10 +44,11 @@ def index():
 
     # ========== STEP 3: Get issued quantities per department per item ==========
     c.execute("""
-        SELECT e.department AS raw_department, i.item_name, i.unit, ir.qty
+        SELECT e.department AS raw_department, i.item_name, i.unit, COALESCE(SUM(ir.qty), 0) AS qty
         FROM issue_register ir
         JOIN employees e ON ir.employee_id = e.id
         JOIN items i ON ir.item_id = i.id
+        GROUP BY e.department, i.item_name, i.unit
     """)
     rows = fetchall(c)
 

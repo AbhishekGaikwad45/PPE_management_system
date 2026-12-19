@@ -39,6 +39,10 @@ def index():
 
     from_date = request.args.get('from_date', '')
     to_date = request.args.get('to_date', '')
+    q = request.args.get('q', '').strip()
+    page = max(1, request.args.get('page', 1, type=int))
+    per_page = 100
+    offset = (page - 1) * per_page
 
     if dept_variants:
         c.execute("SELECT id, emp_code, name, department FROM employees WHERE status='Active' AND LOWER(department)=ANY(%s) ORDER BY name", (dept_variants,))
@@ -52,31 +56,30 @@ def index():
         items_raw = fetchall(c)
         items = [{"id": i["id"], "stock": i["stock"], "unit": i["unit"], "label": f"{i['item_name']} [Stock: {i['stock']} {i['unit']}]", "badge": f"{i['item_name']} [{i['stock']} {i['unit']}]"} for i in items_raw]
     else:
-        # Calculate real department-specific stock balance for each item
+        # Aggregate department-specific stock in 3 single-pass queries instead of correlated subqueries per item
         c.execute("""
-            SELECT 
-                i.id, i.item_name, i.unit, i.added_by_department,
-                (
-                    COALESCE((
-                        SELECT SUM(r.qty) 
-                        FROM stock_receipts r 
-                        WHERE r.item_id = i.id AND LOWER(r.department) = ANY(%s)
-                    ), 0)
-                    -
-                    COALESCE((
-                        SELECT SUM(ir.qty) 
-                        FROM issue_register ir 
-                        WHERE ir.item_id = i.id AND LOWER(ir.department) = ANY(%s)
-                    ), 0)
-                    +
-                    COALESCE((
-                        SELECT SUM(rr.qty_no) 
-                        FROM return_register rr 
-                        JOIN issue_register ir2 ON ir2.id = rr.issue_id 
-                        WHERE rr.item_id = i.id AND LOWER(ir2.department) = ANY(%s)
-                    ), 0)
-                ) AS dept_stock
+            SELECT i.id, i.item_name, i.unit,
+                   COALESCE(rec.total, 0) - COALESCE(iss.total, 0) + COALESCE(ret.total, 0) AS dept_stock
             FROM items i
+            LEFT JOIN (
+                SELECT item_id, SUM(qty) AS total
+                FROM stock_receipts
+                WHERE LOWER(department) = ANY(%s)
+                GROUP BY item_id
+            ) rec ON rec.item_id = i.id
+            LEFT JOIN (
+                SELECT item_id, SUM(qty) AS total
+                FROM issue_register
+                WHERE LOWER(department) = ANY(%s)
+                GROUP BY item_id
+            ) iss ON iss.item_id = i.id
+            LEFT JOIN (
+                SELECT rr.item_id, SUM(rr.qty_no) AS total
+                FROM return_register rr
+                JOIN issue_register ir2 ON ir2.id = rr.issue_id
+                WHERE LOWER(ir2.department) = ANY(%s)
+                GROUP BY rr.item_id
+            ) ret ON ret.item_id = i.id
             ORDER BY i.item_name
         """, (dept_variants, dept_variants, dept_variants))
         items_raw = fetchall(c)
@@ -94,26 +97,47 @@ def index():
                     "badge": f"{i['item_name']} [{d_stock} {i['unit']}]"
                 })
 
-    query = """
+    where_sql = "WHERE 1=1"
+    params = []
+    if dept_variants:
+        where_sql += " AND LOWER(e.department)=ANY(%s)"
+        params.append(dept_variants)
+    if from_date:
+        where_sql += " AND ir.issue_date >= %s"
+        params.append(from_date)
+    if to_date:
+        where_sql += " AND ir.issue_date <= %s"
+        params.append(to_date)
+    if q:
+        where_sql += " AND (e.name ILIKE %s OR e.emp_code ILIKE %s OR i.item_name ILIKE %s)"
+        like_q = f"%{q}%"
+        params.extend([like_q, like_q, like_q])
+
+    count_query = f"""
+        SELECT COUNT(*) AS cnt
+        FROM issue_register ir
+        JOIN employees e ON ir.employee_id=e.id
+        JOIN items i ON ir.item_id=i.id
+        {where_sql}
+    """
+    c.execute(count_query, tuple(params))
+    count_row = c.fetchone()
+    total_count = (count_row.get('cnt', 0) if isinstance(count_row, dict) else count_row[0]) if count_row else 0
+    total_pages = max(1, (total_count + per_page - 1) // per_page)
+    if page > total_pages:
+        page = total_pages
+        offset = (page - 1) * per_page
+
+    query = f"""
         SELECT ir.*, e.name as emp_name, e.emp_code, e.department, i.item_name, i.unit
         FROM issue_register ir
         JOIN employees e ON ir.employee_id=e.id
         JOIN items i ON ir.item_id=i.id
-        WHERE 1=1
+        {where_sql}
+        ORDER BY ir.issue_date DESC, ir.id DESC
+        LIMIT %s OFFSET %s
     """
-    params = []
-    if dept_variants:
-        query += " AND LOWER(e.department)=ANY(%s)"
-        params.append(dept_variants)
-    if from_date:
-        query += " AND ir.issue_date >= %s"
-        params.append(from_date)
-    if to_date:
-        query += " AND ir.issue_date <= %s"
-        params.append(to_date)
-    query += " ORDER BY ir.issue_date DESC"
-
-    c.execute(query, tuple(params))
+    c.execute(query, tuple(params) + (per_page, offset))
     issues = fetchall(c)
     conn.close()
 
@@ -126,7 +150,8 @@ def index():
     can_delete = has_permission('can_delete')
 
     return render_template('issues.html', employees=employees, items=items, issues=issues,
-                            today=date.today(), from_date=from_date, to_date=to_date,
+                            today=date.today(), from_date=from_date, to_date=to_date, q=q,
+                            page=page, total_pages=total_pages, total_count=total_count, per_page=per_page,
                             can_create=can_create, can_edit=can_edit, can_delete=can_delete)
 
 

@@ -50,7 +50,7 @@ def index():
     # Pull raw department text for every Active employee and group in Python —
     # more reliable than SQL TRIM(), which does not strip \r / \t / other
     # hidden whitespace that can sneak in from the SQL Server import.
-    c.execute("SELECT department FROM employees WHERE status='Active'")
+    c.execute("SELECT department, COUNT(*) AS cnt FROM employees WHERE status='Active' GROUP BY department")
     raw_dept_rows = fetchall(c)
 
     dept_counts = {}
@@ -59,7 +59,7 @@ def index():
         raw = row['department']
         raw_clean = raw.strip() if raw else ''
         display = raw_clean if raw_clean else 'Unassigned'
-        dept_counts[display] = dept_counts.get(display, 0) + 1
+        dept_counts[display] = dept_counts.get(display, 0) + (row['cnt'] or 0)
         display_to_raw.setdefault(display, set()).add(raw)  # keep the exact original raw value for filtering
     display_to_raw = {k: list(v) for k, v in display_to_raw.items()}
 
